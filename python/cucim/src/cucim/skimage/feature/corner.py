@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2009-2022 the scikit-image team
-# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
 import functools
@@ -19,6 +19,7 @@ from cucim.skimage.util import img_as_float
 from .._shared._gradient import gradient
 from .._shared.utils import _supported_float_type, warn
 from ..transform import integral_image
+from ._corner_subpix import corner_subpix_gpu
 from ._hessian_det_appx import _hessian_matrix_det
 from .peak import peak_local_max
 from .util import _prepare_grayscale_input_nD
@@ -1282,6 +1283,81 @@ def corner_foerstner(image, sigma=1):
     q = cp.empty_like(Arr)
     kernel = _get_foerstner_kernel()
     return kernel(Arr, Acc, Arc, w, q)
+
+
+def corner_subpix(image, corners, window_size=11, alpha=0.99):
+    """Determine subpixel position of corners.
+
+    A statistical test decides whether the corner is defined as the
+    intersection of two edges or a single peak. Depending on the classification
+    result, the subpixel corner location is determined based on the local
+    covariance of the grey-values. If the significance level for either
+    statistical test is not sufficient, the corner cannot be classified, and
+    the output subpixel position is set to NaN.
+
+    Parameters
+    ----------
+    image : (M, N) cupy.ndarray
+        Input image.
+    corners : (K, 2) cupy.ndarray
+        Corner coordinates `(row, col)`.
+    window_size : int, optional
+        Search window size for subpixel estimation.
+    alpha : float, optional
+        Significance level for corner classification.
+
+    Returns
+    -------
+    positions : (K, 2) cupy.ndarray
+        Subpixel corner positions. NaN for "not classified" corners.
+
+    Notes
+    -----
+    All corners are processed in parallel on the GPU, so the sums over each
+    window are taken in a different order than in scikit-image and the
+    positions can differ from scikit-image's in the last bits.
+
+    A corner on the first or last row or column of the image (or outside
+    the image) gives NaN; scikit-image raises an error for such a corner.
+
+    References
+    ----------
+    .. [1] Förstner, W., & Gülch, E. (1987, June). A fast operator for
+           detection and precise location of distinct points, corners and
+           centres of circular features. In Proc. ISPRS intercommission
+           conference on fast processing of photogrammetric data (pp. 281-305).
+           https://cseweb.ucsd.edu/classes/sp02/cse252/foerstner/foerstner.pdf
+    .. [2] https://en.wikipedia.org/wiki/Corner_detection
+
+    Examples
+    --------
+    >>> import cupy as cp
+    >>> from cucim.skimage.feature import (corner_harris, corner_peaks,
+    ...                                    corner_subpix)
+    >>> img = cp.zeros((10, 10))
+    >>> img[:5, :5] = 1
+    >>> img[5:, 5:] = 1
+    >>> img.astype(int)
+    array([[1, 1, 1, 1, 1, 0, 0, 0, 0, 0],
+           [1, 1, 1, 1, 1, 0, 0, 0, 0, 0],
+           [1, 1, 1, 1, 1, 0, 0, 0, 0, 0],
+           [1, 1, 1, 1, 1, 0, 0, 0, 0, 0],
+           [1, 1, 1, 1, 1, 0, 0, 0, 0, 0],
+           [0, 0, 0, 0, 0, 1, 1, 1, 1, 1],
+           [0, 0, 0, 0, 0, 1, 1, 1, 1, 1],
+           [0, 0, 0, 0, 0, 1, 1, 1, 1, 1],
+           [0, 0, 0, 0, 0, 1, 1, 1, 1, 1],
+           [0, 0, 0, 0, 0, 1, 1, 1, 1, 1]])
+    >>> coords = corner_peaks(corner_harris(img), min_distance=2)
+    >>> coords_subpix = corner_subpix(img, coords, window_size=7)
+    >>> coords_subpix
+    array([[4.5, 4.5]])
+
+    """
+    if image.ndim != 2:
+        raise ValueError("corner_subpix requires a 2D image")
+    float_dtype = _supported_float_type(image.dtype)
+    return corner_subpix_gpu(image, corners, window_size, alpha, float_dtype)
 
 
 def corner_peaks(

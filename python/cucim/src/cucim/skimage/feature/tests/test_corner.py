@@ -1,11 +1,15 @@
 # SPDX-FileCopyrightText: 2009-2022 the scikit-image team
-# SPDX-FileCopyrightText: Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
 import cupy as cp
 import numpy as np
 import pytest
-from cupy.testing import assert_array_almost_equal, assert_array_equal
+from cupy.testing import (
+    assert_allclose,
+    assert_array_almost_equal,
+    assert_array_equal,
+)
 from numpy.testing import assert_equal
 from skimage import data, draw
 from skimage.feature import hessian_matrix_det as hessian_matrix_det_cpu
@@ -21,6 +25,7 @@ from cucim.skimage.feature import (
     corner_kitchen_rosenfeld,
     corner_peaks,
     corner_shi_tomasi,
+    corner_subpix,
     hessian_matrix,
     hessian_matrix_det,
     hessian_matrix_eigvals,
@@ -575,52 +580,123 @@ def test_rotated_img():
     assert (cp.sort(results[1]) == cp.sort(results_rotated[0])).all()
 
 
-# def test_subpix_edge():
-#     img = cp.zeros((50, 50))
-#     img[:25, :25] = 255
-#     img[25:, 25:] = 255
-#     corner = peak_local_max(corner_harris(img),
-#                             min_distance=10, threshold_rel=0, num_peaks=1)
-#     subpix = corner_subpix(img, corner)
-#     assert_array_equal(subpix[0], (24.5, 24.5))
+@pytest.mark.parametrize("dtype", [cp.float16, cp.float32, cp.float64])
+def test_subpix_edge(dtype):
+    img = cp.zeros((50, 50), dtype=dtype)
+    img[:25, :25] = 255
+    img[25:, 25:] = 255
+    corner = peak_local_max(
+        corner_harris(img), min_distance=10, threshold_rel=0, num_peaks=1
+    )
+    subpix = corner_subpix(img, corner)
+    assert subpix.dtype == _supported_float_type(dtype)
+    assert_allclose(subpix[0], (24.5, 24.5))
 
 
-# def test_subpix_dot():
-#     img = cp.zeros((50, 50))
-#     img[25, 25] = 255
-#     corner = peak_local_max(corner_harris(img),
-#                             min_distance=10, threshold_rel=0, num_peaks=1)
-#     subpix = corner_subpix(img, corner)
-#     assert_array_equal(subpix[0], (25, 25))
+def test_subpix_dot():
+    img = cp.zeros((50, 50))
+    img[25, 25] = 255
+    corner = peak_local_max(
+        corner_harris(img), min_distance=10, threshold_rel=0, num_peaks=1
+    )
+    subpix = corner_subpix(img, corner)
+    assert_allclose(subpix[0], (25, 25))
 
 
-# def test_subpix_no_class():
-#     img = cp.zeros((50, 50))
-#     subpix = corner_subpix(img, cp.asarray([[25, 25]]))
-#     assert_array_equal(subpix[0], (cp.nan, cp.nan))
+def test_subpix_no_class():
+    img = cp.zeros((50, 50))
+    subpix = corner_subpix(img, cp.asarray([[25, 25]]))
+    assert_array_equal(subpix[0], (cp.nan, cp.nan))
 
-#     img[25, 25] = 1e-10
-#     corner = peak_local_max(corner_harris(img),
-#                             min_distance=10, threshold_rel=0, num_peaks=1)
-#     subpix = corner_subpix(img, corner)
-#     assert_array_equal(subpix[0], (cp.nan, cp.nan))
+    img[25, 25] = 1e-10
+    corner = peak_local_max(
+        corner_harris(img), min_distance=10, threshold_rel=0, num_peaks=1
+    )
+    subpix = corner_subpix(img, corner)
+    assert_array_equal(subpix[0], (cp.nan, cp.nan))
 
 
-# def test_subpix_border():
-#     img = cp.zeros((50, 50))
-#     img[1:25, 1:25] = 255
-#     img[25:-1, 25:-1] = 255
-#     corner = corner_peaks(corner_harris(img), threshold_rel=0)
-#     subpix = corner_subpix(img, corner, window_size=11)
-#     ref = cp.asarray([[24.5, 24.5],
-#                     [0.52040816, 0.52040816],
-#                     [0.52040816, 24.47959184],
-#                     [24.47959184, 0.52040816],
-#                     [24.52040816, 48.47959184],
-#                     [48.47959184, 24.52040816],
-#                     [48.47959184, 48.47959184]])
+def test_subpix_border():
+    img = cp.zeros((50, 50))
+    img[1:25, 1:25] = 255
+    img[25:-1, 25:-1] = 255
+    corner = corner_peaks(corner_harris(img), threshold_rel=0)
+    subpix = corner_subpix(img, corner, window_size=11)
+    ref = cp.asarray(
+        [
+            [24.5, 24.5],
+            [0.52040816, 0.52040816],
+            [0.52040816, 24.47959184],
+            [24.47959184, 0.52040816],
+            [24.52040816, 48.47959184],
+            [48.47959184, 24.52040816],
+            [48.47959184, 48.47959184],
+        ]
+    )
+    # corner_peaks may return tied corners in a different order than
+    # scikit-image's, so compare the rows sorted
+    subpix = subpix[cp.lexsort(subpix.T[::-1])]
+    ref = ref[cp.lexsort(ref.T[::-1])]
+    assert_array_almost_equal(subpix, ref)
 
-#     assert_array_almost_equal(subpix, ref)
+
+def test_subpix_outermost_rows_and_columns():
+    # scikit-image raises an error for these corners; here they are NaN
+    # and the other corners are unaffected
+    img = cp.zeros((50, 50))
+    img[1:25, 1:25] = 255
+    img[25:-1, 25:-1] = 255
+    corners = cp.asarray(
+        [[0, 10], [49, 10], [10, 0], [10, 49], [-3, 5], [5, 60], [24, 24]]
+    )
+    subpix = corner_subpix(img, corners)
+    assert cp.isnan(subpix[:6]).all()
+    assert_allclose(subpix[6], (24.5, 24.5))
+
+
+def test_subpix_empty_and_host_corners():
+    img = cp.zeros((20, 20), dtype=cp.float32)
+    img[:10, :10] = 1
+    assert corner_subpix(img, cp.empty((0, 2), dtype=int)).shape == (0, 2)
+    res = corner_subpix(img, np.array([[9.0, 9.0]]))
+    assert_allclose(res, corner_subpix(img, cp.asarray([[9, 9]])))
+    with pytest.raises(ValueError):
+        corner_subpix(img, cp.asarray([[9.5, 9.0]]))
+    with pytest.raises(ValueError):
+        corner_subpix(cp.zeros((5, 5, 5)), cp.asarray([[2, 2]]))
+
+
+@pytest.mark.parametrize("window_size", [3, 6, 7, 11, 13, 31])
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32, np.float64])
+@pytest.mark.parametrize("alpha", [0.9, 0.99])
+def test_subpix_vs_skimage(window_size, dtype, alpha):
+    import skimage.feature as skf
+
+    image = data.camera()[::2, ::2]
+    if dtype != np.uint8:
+        image = (image / 255).astype(dtype)
+    corners = skf.corner_peaks(
+        skf.corner_harris(image), min_distance=3, threshold_rel=0.001
+    )
+    # also corners one pixel from the border
+    corners = np.concatenate([corners, [[1, 1], [1, 100], [254, 254]]])
+    ref = skf.corner_subpix(
+        image, corners, window_size=window_size, alpha=alpha
+    )
+    res = corner_subpix(
+        cp.asarray(image),
+        cp.asarray(corners),
+        window_size=window_size,
+        alpha=alpha,
+    )
+    assert res.dtype == _supported_float_type(image.dtype)
+    res = cp.asnumpy(res)
+    # same classification (NaN or not) and positions within tolerance
+    assert_equal(np.isnan(res), np.isnan(ref))
+    assert np.isnan(ref).sum() < ref.size
+    # positions are pixel coordinates (up to 256): absolute tolerance
+    atol = 1e-4 if res.dtype == np.float32 else 1e-9
+    np.testing.assert_allclose(res, ref, rtol=0, atol=atol, equal_nan=True)
 
 
 def test_num_peaks():

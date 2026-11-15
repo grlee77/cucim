@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2009-2022 the scikit-image team
-# SPDX-FileCopyrightText: Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
 # Explicitly setting `__all__` is necessary for type inference engines
@@ -20,6 +20,7 @@ __all__ = [
     "corner_harris",
     "corner_shi_tomasi",
     "corner_foerstner",
+    "corner_subpix",
     "corner_peaks",
     "match_template",
     "match_descriptors",
@@ -39,6 +40,7 @@ from .corner import (
     corner_kitchen_rosenfeld,
     corner_peaks,
     corner_shi_tomasi,
+    corner_subpix,
     hessian_matrix,
     hessian_matrix_det,
     hessian_matrix_eigvals,
