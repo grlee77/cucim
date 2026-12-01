@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
@@ -63,6 +63,17 @@ class MatchTemplateBench(ImageBench):
         self.args_gpu = (imaged, templated)
 
 
+class CornerSubpixBench(ImageBench):
+    def set_args(self, dtype):
+        super().set_args(dtype)
+        (image,) = self.args_cpu
+        response = skimage.feature.corner_harris(image)
+        corners = skimage.feature.corner_peaks(response, min_distance=5)
+        extra_args = (corners,)
+        self.args_cpu += extra_args
+        self.args_gpu += tuple(cp.asarray(arg) for arg in extra_args)
+
+
 def main(args):
     cfile = "cucim_feature_results.csv"
     if getattr(args, "no_resume", False) or not os.path.exists(cfile):
@@ -80,6 +91,7 @@ def main(args):
             True,
             True,
         ),
+        ("corner_subpix", dict(), dict(), False, False),
         ("canny", dict(sigma=1.8), dict(), False, False),
         # reduced default rings, histograms, orientations to fit daisy at
         # (3840, 2160) into GPU memory
@@ -183,6 +195,17 @@ def main(args):
                 module_gpu=cucim.skimage.feature,
                 run_cpu=run_cpu,
             )
+        elif function_name == "corner_subpix":
+            B = CornerSubpixBench(
+                function_name=function_name,
+                shape=shape,
+                dtypes=dtypes,
+                fixed_kwargs=fixed_kwargs,
+                var_kwargs=var_kwargs,
+                module_cpu=skimage.feature,
+                module_gpu=cucim.skimage.feature,
+                run_cpu=run_cpu,
+            )
         elif function_name != "match_template":
             if function_name == "multiscale_basic_features":
                 fixed_kwargs["channel_axis"] = -1 if shape[-1] == 3 else None
@@ -225,6 +248,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Benchmarking cuCIM Feature")
     # fmt: off
     func_name_choices = [
+        "corner_subpix",
         "multiscale_basic_features", "canny", "daisy", "structure_tensor",
         "hessian_matrix", "hessian_matrix_det", "shape_index",
         "corner_kitchen_rosenfeld", "corner_harris", "corner_shi_tomasi",
