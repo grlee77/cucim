@@ -741,6 +741,38 @@ def test_subpix_large_intensities(dtype, scale):
     assert cp.isnan(corner_subpix(cp.asarray(image), corners)).all()
 
 
+@pytest.mark.parametrize("window_size", [-5, -1, 0])
+@pytest.mark.parametrize("corners", [np.array([[10, 10]]), np.empty((0, 2))])
+def test_subpix_invalid_window_size_value(window_size, corners):
+    image = cp.zeros((20, 20), dtype=cp.float32)
+    with pytest.raises(ValueError, match="window_size"):
+        corner_subpix(image, corners, window_size=window_size)
+
+
+@pytest.mark.parametrize("window_size", [1.5, 3.0, "5"])
+def test_subpix_invalid_window_size_type(window_size):
+    image = cp.zeros((20, 20), dtype=cp.float32)
+    corners = np.array([[10, 10]])
+    with pytest.raises(TypeError):
+        corner_subpix(image, corners, window_size=window_size)
+
+
+@pytest.mark.parametrize("window_size", [1, 2])
+def test_subpix_small_window_size(window_size):
+    from skimage.feature import corner_subpix as corner_subpix_cpu
+
+    image = np.zeros((20, 20), dtype=np.float32)
+    image[:10, :10] = 1
+    image[10:, 10:] = 1
+    corners = np.array([[9, 9], [10, 10]])
+    expected = corner_subpix_cpu(image, corners, window_size=window_size)
+    actual = corner_subpix(
+        cp.asarray(image), corners, window_size=window_size
+    ).get()
+    assert np.isnan(expected).all()
+    assert np.isnan(actual).all()
+
+
 def test_num_peaks():
     """For a bunch of different values of num_peaks, check that
     peak_local_max returns exactly the right amount of peaks. Test

@@ -25,6 +25,7 @@ own dtype and converts each value.
 """
 
 import functools
+import operator
 
 import cupy as cp
 import numpy as np
@@ -252,6 +253,9 @@ def _corners_as_int(corners):
 
 
 def corner_subpix_gpu(image, corners, window_size, alpha, float_dtype):
+    window_size = operator.index(window_size)
+    if window_size <= 0:
+        raise ValueError("window_size must be a positive integer")
     corners = _corners_as_int(corners)
     K = corners.shape[0]
     out = cp.empty((K, 2), dtype=float_dtype)
@@ -263,8 +267,8 @@ def corner_subpix_gpu(image, corners, window_size, alpha, float_dtype):
         in_t = _c_types[image.dtype.type]
     image = cp.ascontiguousarray(image)
     f_t = _c_types[np.dtype(float_dtype).type]
-    t_crit_dot, t_crit_edge = _critical_values(int(window_size), float(alpha))
-    wext = (int(window_size) - 1) // 2
+    t_crit_dot, t_crit_edge = _critical_values(window_size, float(alpha))
+    wext = (window_size - 1) // 2
     H, W = image.shape
     kernel = _get_subpix_kernel(in_t, f_t)
     threads = 32 * WARPS_PER_BLOCK
