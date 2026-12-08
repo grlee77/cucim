@@ -66,6 +66,11 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
 
 #ifdef CUCIM_HAS_NVIMGCODEC
 
+// Decode a complete IFD into host memory allocated with cucim_malloc.
+bool decode_ifd_image_nvimgcodec(const IfdInfo& ifd_info,
+                                nvimgcodecCodeStream_t main_code_stream,
+                                uint8_t*& output_buffer);
+
 /**
  * @brief ROI (Region of Interest) specification for batch decoding
  */

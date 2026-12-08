@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <format>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -24,7 +25,9 @@
 #include <cucim/logger/timer.h>
 #include <cucim/memory/memory_manager.h>
 #include <cucim/profiler/nvtx3.h>
+#include <cucim/util/checked_math.h>
 
+#include "cuslide/nvimgcodec/nvimgcodec_decoder.h"
 #include "ifd.h"
 
 static constexpr int DEFAULT_IFD_SIZE = 32;
@@ -1409,8 +1412,38 @@ bool TIFF::read_associated_image(const cucim::io::format::ImageMetadataDesc* met
                                  cucim::io::format::ImageMetadataDesc* out_metadata_desc)
 {
     PROF_SCOPED_RANGE(PROF_EVENT(tiff_read_associated_image));
-    // TODO: implement
     (void)metadata;
+
+#ifdef CUCIM_HAS_NVIMGCODEC
+    const auto associated_image = associated_images_.find(request->associated_image_name);
+    if (associated_image == associated_images_.end())
+    {
+        return false;
+    }
+
+    const auto& buf_desc = associated_image->second;
+    if (buf_desc.type == AssociatedImageBufferType::IFD_IMAGE_DESC)
+    {
+        throw std::runtime_error("Base64-encoded associated images are unsupported by cuslide2.");
+    }
+    if (buf_desc.type != AssociatedImageBufferType::IFD)
+    {
+        return false;
+    }
+
+    const auto& image_ifd = ifd(buf_desc.ifd_index);
+    const auto parser_index = image_ifd->parser_index_;
+    const auto& parser = (parser_index == 0) ? *nvimgcodec_parser_ : *companion_parsers_[parser_index - 1];
+    const auto& ifd_info = parser.get_ifd(image_ifd->local_ifd_index_);
+    const auto compression = image_ifd->compression();
+    if ((compression != COMPRESSION_JPEG && compression != COMPRESSION_LZW) ||
+        ifd_info.num_channels != 3 || ifd_info.bits_per_sample != 8)
+    {
+        throw std::runtime_error(std::format(
+            "Unsupported associated image '{}' in IFD[{}] (compression {}, {} channels, {} bits per sample).",
+            request->associated_image_name, buf_desc.ifd_index, compression,
+            ifd_info.num_channels, ifd_info.bits_per_sample));
+    }
 
     std::string device_name(request->device);
     if (request->shm_name)
@@ -1419,114 +1452,31 @@ bool TIFF::read_associated_image(const cucim::io::format::ImageMetadataDesc* met
     }
     cucim::io::Device out_device(device_name);
 
-    uint8_t* raster = nullptr;
-    size_t raster_size = 0;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    uint32_t samples_per_pixel = 0;
-
-    // Raw metadata for the associated image
-    const char* raw_data_ptr = nullptr;
-    size_t raw_data_len = 0;
-    // Json metadata for the associated image
-    char* json_data_ptr = nullptr;
-
-    auto associated_image = associated_images_.find(request->associated_image_name);
-    if (associated_image != associated_images_.end())
+    const auto raster_size = cucim::util::checked_raster_size(ifd_info.width, ifd_info.height, ifd_info.num_channels);
+    uint8_t* decoded = nullptr;
+    if (!::cuslide2::nvimgcodec::decode_ifd_image_nvimgcodec(ifd_info, parser.get_main_code_stream(), decoded))
     {
-        auto& buf_desc = associated_image->second;
-
-        switch (buf_desc.type)
-        {
-        case AssociatedImageBufferType::IFD: {
-            const auto& image_ifd = ifd(buf_desc.ifd_index);
-
-            auto& image_description = image_ifd->image_description();
-            auto image_description_size = image_description.size();
-
-            // Assign image description into raw_data_ptr
-            raw_data_ptr = image_description.c_str();
-            raw_data_len = image_description_size;
-
-            width = image_ifd->width_;
-            height = image_ifd->height_;
-            samples_per_pixel = image_ifd->samples_per_pixel_;
-            raster_size = width * height * samples_per_pixel;
-
-            uint16_t compression_method = image_ifd->compression_;
-
-            if (compression_method != COMPRESSION_JPEG && compression_method != COMPRESSION_LZW)
-            {
-                #ifdef DEBUG
-                cucim::print(stderr,
-                           "[Error] Unsupported compression method in read_associated_image()! (compression: {})\n",
-                           compression_method);
-                #endif // DEBUG
-                return false;
-            }
-
-            // REMOVED: Legacy CPU decoder code for strips
-            // In a pure nvImageCodec build, associated images should use nvImageCodec decoding
-            // This legacy strip-based decoding path should not be used
-            throw std::runtime_error(std::format(
-                "INTERNAL ERROR: Legacy strip-based CPU decoder path reached. "
-                "This should not happen in nvImageCodec build. "
-                "Compression method: {}, IFD index: {}. "
-                "Associated images should be decoded via nvImageCodec.",
-                compression_method, buf_desc.desc_ifd_index));
-            break;
-        }
-        case AssociatedImageBufferType::IFD_IMAGE_DESC: {
-            // REMOVED: Legacy CPU decoder code for base64-encoded JPEG in ImageDescription
-            // In a pure nvImageCodec build, this path should not be used
-            // Base64-encoded images in metadata should be decoded via nvImageCodec
-            throw std::runtime_error(
-                "INTERNAL ERROR: Legacy IFD_IMAGE_DESC CPU decoder path reached. "
-                "This should not happen in nvImageCodec build. "
-                "Base64-encoded associated images should be decoded via nvImageCodec.");
-        }
-        case AssociatedImageBufferType::FILE_OFFSET:
-            // TODO: implement
-            break;
-        case AssociatedImageBufferType::BUFFER_POINTER:
-            // TODO: implement
-            break;
-        case AssociatedImageBufferType::OWNED_BUFFER_POINTER:
-            // TODO: implement
-            break;
-        }
+        throw std::runtime_error(std::format("Failed to decode associated image '{}' in IFD[{}] with nvImageCodec.",
+                                             request->associated_image_name, buf_desc.ifd_index));
     }
-
-    // Populate image data
-    const uint16_t ndim = 3;
-
-    int64_t* container_shape = static_cast<int64_t*>(cucim_malloc(sizeof(int64_t) * ndim));
-    container_shape[0] = height;
-    container_shape[1] = width;
-    container_shape[2] = 3; // TODO: hard-coded for 'C'
-
-    // Copy the raster memory and free it if needed.
-    cucim::memory::move_raster_from_host((void**)&raster, raster_size, out_device);
-
-    auto& out_image_container = out_image_data->container;
-    out_image_container.data = raster;
-    out_image_container.device = DLDevice{ static_cast<DLDeviceType>(out_device.type()), out_device.index() };
-    out_image_container.ndim = ndim;
-    out_image_container.dtype = { kDLUInt, 8, 1 };
-    out_image_container.shape = container_shape;
-    out_image_container.strides = nullptr; // Tensor is compact and row-majored
-    out_image_container.byte_offset = 0;
-
-    auto& shm_name = out_device.shm_name();
-    size_t shm_name_len = shm_name.size();
-    if (shm_name_len != 0)
+    std::unique_ptr<uint8_t, decltype(&cucim_free)> raster(decoded, cucim_free);
+    constexpr uint16_t ndim = 3;
+    std::unique_ptr<int64_t, decltype(&cucim_free)> container_shape(
+        static_cast<int64_t*>(cucim_malloc(sizeof(int64_t) * ndim)), cucim_free);
+    const auto& shm_name = out_device.shm_name();
+    std::unique_ptr<char, decltype(&cucim_free)> shm(
+        shm_name.empty() ? nullptr : static_cast<char*>(cucim_malloc(shm_name.size() + 1)), cucim_free);
+    if (!container_shape || (!shm_name.empty() && !shm))
     {
-        out_image_data->shm_name = static_cast<char*>(cucim_malloc(shm_name_len + 1));
-        memcpy(out_image_data->shm_name, shm_name.c_str(), shm_name_len + 1);
+        throw std::bad_alloc();
     }
-    else
+    auto* dimensions = container_shape.get();
+    dimensions[0] = ifd_info.height;
+    dimensions[1] = ifd_info.width;
+    dimensions[2] = ifd_info.num_channels;
+    if (shm)
     {
-        out_image_data->shm_name = nullptr;
+        memcpy(shm.get(), shm_name.c_str(), shm_name.size() + 1);
     }
 
     // Populate metadata
@@ -1540,7 +1490,7 @@ bool TIFF::read_associated_image(const cucim::io::format::ImageMetadataDesc* met
 
         std::pmr::vector<int64_t> shape(&resource);
         shape.reserve(ndim);
-        shape.insert(shape.end(), &container_shape[0], &container_shape[ndim]);
+        shape.insert(shape.end(), dimensions, dimensions + ndim);
 
         DLDataType dtype{ kDLUInt, 8, 1 };
 
@@ -1593,9 +1543,6 @@ bool TIFF::read_associated_image(const cucim::io::format::ImageMetadataDesc* met
         const size_t associated_image_count = 0;
         std::pmr::vector<std::string_view> associated_image_names(&resource);
 
-        std::string_view raw_data{ raw_data_ptr ? raw_data_ptr : "", raw_data_len };
-        std::string_view json_data{ json_data_ptr ? json_data_ptr : "" };
-
         out_metadata.ndim(ndim);
         out_metadata.dims(std::move(dims));
         out_metadata.shape(std::move(shape));
@@ -1613,11 +1560,30 @@ bool TIFF::read_associated_image(const cucim::io::format::ImageMetadataDesc* met
         out_metadata.level_tile_sizes(std::move(level_tile_sizes));
         out_metadata.image_count(associated_image_count);
         out_metadata.image_names(std::move(associated_image_names));
-        out_metadata.raw_data(raw_data);
-        out_metadata.json_data(json_data);
+        out_metadata.raw_data(image_ifd->image_description());
+        out_metadata.json_data("");
     }
 
+    void* output = raster.get();
+    cucim::memory::move_raster_from_host(&output, raster_size, out_device);
+    raster.release(); // Ownership was transferred to the output or freed by the device copy.
+
+    auto& container = out_image_data->container;
+    container.data = output;
+    container.device = DLDevice{ static_cast<DLDeviceType>(out_device.type()), out_device.index() };
+    container.ndim = ndim;
+    container.dtype = { kDLUInt, 8, 1 };
+    container.shape = container_shape.release();
+    container.strides = nullptr;
+    container.byte_offset = 0;
+    out_image_data->shm_name = shm.release();
     return true;
+#else
+    (void)request;
+    (void)out_image_data;
+    (void)out_metadata_desc;
+    throw std::runtime_error("cuslide2 requires nvImageCodec to decode associated images.");
+#endif
 }
 
 cucim::filesystem::Path TIFF::file_path() const

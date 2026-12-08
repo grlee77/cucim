@@ -289,29 +289,20 @@ DecodePixelSpec resolve_decode_pixel_spec(const IfdInfo& ifd_info)
 // IFD-Level Region Decoding (Primary Decode Function)
 // ============================================================================
 
-bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
-                                  nvimgcodecCodeStream_t main_code_stream,
-                                  uint32_t x, uint32_t y,
-                                  uint32_t width, uint32_t height,
-                                  uint8_t*& output_buffer,
-                                  const cucim::io::Device& out_device,
-                                  cudaStream_t cuda_stream)
+static bool decode_ifd(const IfdInfo& ifd_info,
+                       nvimgcodecCodeStream_t main_code_stream,
+                       const RoiRegion* roi,
+                       uint8_t*& output_buffer,
+                       const cucim::io::Device& out_device,
+                       cudaStream_t cuda_stream)
 {
     // Normalize: treat nullptr as the default CUDA stream
     if (!cuda_stream) cuda_stream = cudaStream_t(0);
 
     if (!main_code_stream)
     {
-        #ifdef DEBUG
-        cucim::print("❌ Invalid main_code_stream\n");
-        #endif
         return false;
     }
-
-    #ifdef DEBUG
-    cucim::print("🚀 Decoding IFD[{}] region: [{},{}] {}x{}, codec: {}\n",
-              ifd_info.index, x, y, width, height, ifd_info.codec);
-    #endif
 
     try
     {
@@ -337,44 +328,51 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
         // the CPU-only backends for JPEG 2000, see get_decoder_for()).  For CPU output
         // requests, the buffer_kind is set to STRIDED_HOST below and nvImageCodec
         // handles the GPU decode → host copy internally.
-        nvimgcodecDecoder_t decoder = manager.get_decoder_for(ifd_info);
+        // An associated-image read can overlap another read or an in-flight
+        // batch. Keep its decoder state independent of the shared ROI decoder.
+        std::unique_ptr<std::remove_pointer_t<nvimgcodecDecoder_t>, decltype(&nvimgcodecDecoderDestroy)>
+            associated_decoder(roi ? nullptr : manager.create_associated_image_decoder(), nvimgcodecDecoderDestroy);
+        nvimgcodecDecoder_t decoder = roi ? manager.get_decoder_for(ifd_info) : associated_decoder.get();
+        if (!decoder)
+        {
+            return false;
+        }
 
         #ifdef DEBUG
         cucim::print("  💡 Decoding with default decoder (output buffer: {})\n", target_is_cpu ? "host" : "device");
         #endif
 
-        // Step 1: Create view with ROI for this IFD
-        nvimgcodecRegion_t region{};
-        region.struct_type = NVIMGCODEC_STRUCTURE_TYPE_REGION;
-        region.struct_size = sizeof(nvimgcodecRegion_t);
-        region.struct_next = nullptr;
-        region.ndim = 2;
-        region.start[0] = y;  // row
-        region.start[1] = x;  // col
-        region.end[0] = y + height;
-        region.end[1] = x + width;
-
+        // Give each decode its own substream so concurrent reads of the same IFD
+        // can proceed independently.
         nvimgcodecCodeStreamView_t view{};
         view.struct_type = NVIMGCODEC_STRUCTURE_TYPE_CODE_STREAM_VIEW;
         view.struct_size = sizeof(nvimgcodecCodeStreamView_t);
-        view.struct_next = nullptr;
         view.image_idx = ifd_info.index;
-        view.region = region;
+        view.region.struct_type = NVIMGCODEC_STRUCTURE_TYPE_REGION;
+        view.region.struct_size = sizeof(nvimgcodecRegion_t);
+        const auto width = roi ? roi->width : ifd_info.width;
+        const auto height = roi ? roi->height : ifd_info.height;
+        if (roi)
+        {
+            view.region.ndim = 2;
+            view.region.start[0] = roi->y;
+            view.region.start[1] = roi->x;
+            view.region.end[0] = roi->y + height;
+            view.region.end[1] = roi->x + width;
+        }
 
-        nvimgcodecCodeStream_t roi_stream_raw = nullptr;
-        nvimgcodecStatus_t status = nvimgcodecCodeStreamGetSubCodeStream(main_code_stream,
-                                                                         &roi_stream_raw,
-                                                                         &view);
+        nvimgcodecCodeStream_t substream = nullptr;
+        auto status = nvimgcodecCodeStreamGetSubCodeStream(main_code_stream, &substream, &view);
         if (status != NVIMGCODEC_STATUS_SUCCESS)
         {
             #ifdef DEBUG
-            cucim::print("❌ Failed to create ROI sub-stream (status: {})\n", static_cast<int>(status));
+            cucim::print("❌ Failed to create TIFF substream (status: {})\n", static_cast<int>(status));
             #endif
             return false;
         }
-        UniqueCodeStream roi_stream(roi_stream_raw);
+        UniqueCodeStream decode_stream(substream);
 
-        // Step 2: Determine buffer kind based on target device and availability
+        // Determine buffer kind based on target device and availability.
         int device_count = 0;
         cudaError_t cuda_err = cudaGetDeviceCount(&device_count);
         bool gpu_available = (cuda_err == cudaSuccess && device_count > 0);
@@ -396,7 +394,7 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
             #endif
         }
 
-        // Step 3: Prepare output image info for the region
+        // Prepare the output image.
         nvimgcodecImageInfo_t output_image_info{};
         output_image_info.struct_type = NVIMGCODEC_STRUCTURE_TYPE_IMAGE_INFO;
         output_image_info.struct_size = sizeof(nvimgcodecImageInfo_t);
@@ -422,7 +420,7 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
         // Buffer size is inferred from plane_info rather than set explicitly.
         output_image_info.cuda_stream = cuda_stream;
 
-        // Step 4: Provide output buffer
+        // Provide the output buffer.
         bool use_device_memory = (buffer_kind == NVIMGCODEC_IMAGE_BUFFER_KIND_STRIDED_DEVICE);
         DecodeBuffer decode_buffer;
         if (caller_provided_buffer)
@@ -468,7 +466,6 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
             output_image_info.buffer = decode_buffer.get();
         }
 
-        // Step 5: Create image
         nvimgcodecImage_t image_raw = nullptr;
         status = nvimgcodecImageCreate(manager.get_instance(), &image_raw, &output_image_info);
         if (status != NVIMGCODEC_STATUS_SUCCESS)
@@ -480,18 +477,16 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
         }
         UniqueImage image(image_raw);
 
-        // Step 6: Decode
         nvimgcodecDecodeParams_t decode_params{};
         decode_params.struct_type = NVIMGCODEC_STRUCTURE_TYPE_DECODE_PARAMS;
         decode_params.struct_size = sizeof(nvimgcodecDecodeParams_t);
         decode_params.struct_next = nullptr;
-        decode_params.apply_exif_orientation = 1;
+        decode_params.apply_exif_orientation = roi != nullptr; // Associated images use their stored orientation.
 
-        nvimgcodecCodeStream_t roi_stream_ptr = roi_stream.get();
         nvimgcodecImage_t image_ptr = image.get();
         nvimgcodecFuture_t decode_future_raw = nullptr;
         status = nvimgcodecDecoderDecode(decoder,
-                                         &roi_stream_ptr,
+                                         &substream,
                                          &image_ptr,
                                          1,
                                          &decode_params,
@@ -539,10 +534,29 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
     catch (const std::exception& e)
     {
         #ifdef DEBUG
-        cucim::print("❌ Exception in ROI decoding: {}\n", e.what());
+        cucim::print("❌ Exception in TIFF decoding: {}\n", e.what());
         #endif
         return false;
     }
+}
+
+bool decode_ifd_image_nvimgcodec(const IfdInfo& ifd_info,
+                                nvimgcodecCodeStream_t main_code_stream,
+                                uint8_t*& output_buffer)
+{
+    return decode_ifd(ifd_info, main_code_stream, nullptr, output_buffer, cucim::io::Device{}, nullptr);
+}
+
+bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
+                                 nvimgcodecCodeStream_t main_code_stream,
+                                 uint32_t x, uint32_t y,
+                                 uint32_t width, uint32_t height,
+                                 uint8_t*& output_buffer,
+                                 const cucim::io::Device& out_device,
+                                 cudaStream_t cuda_stream)
+{
+    const RoiRegion roi{ x, y, width, height };
+    return decode_ifd(ifd_info, main_code_stream, &roi, output_buffer, out_device, cuda_stream);
 }
 
 // ============================================================================

@@ -165,6 +165,90 @@ def test_cuslide2_reads_synthetic_pyramid(
         assert mae <= max_mae, (device, mae)
 
 
+def test_cuslide2_reads_philips_macro(tmp_path):
+    path = tmp_path / "philips.tiff"
+    description = """
+    <DataObject ObjectType="DPUfsImport">
+      <Attribute Name="PIM_DP_SCANNED_IMAGES">
+        <Array>
+          <DataObject>
+            <Attribute Name="PIM_DP_IMAGE_TYPE">WSI</Attribute>
+            <Attribute Name="PIIM_PIXEL_DATA_REPRESENTATION_SEQUENCE">
+              <Array>
+                <DataObject>
+                  <Attribute Name="DICOM_PIXEL_SPACING">"0.001" "0.001"</Attribute>
+                </DataObject>
+              </Array>
+            </Attribute>
+          </DataObject>
+        </Array>
+      </Attribute>
+    </DataObject>
+    """
+    macro = _make_image((73, 96, 3))
+    rows_per_strip = 32
+    with tifffile.TiffWriter(path) as tif:
+        tif.write(
+            _make_image(),
+            tile=(TILE, TILE),
+            photometric="rgb",
+            description=description,
+            software="Philips",
+            metadata=None,
+        )
+        tif.write(
+            macro,
+            rowsperstrip=rows_per_strip,
+            photometric="rgb",
+            compression="jpeg",
+            compressionargs={"level": 95},
+            description="Macro",
+            metadata=None,
+        )
+
+    with tifffile.TiffFile(path) as tif:
+        page = tif.pages[1]
+        assert len(page.dataoffsets) == 3
+        expected = page.asarray()
+
+    check = textwrap.dedent(
+        """
+        import json, sys
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        import numpy as np
+        from cucim import CuImage
+
+        image = CuImage(sys.argv[1])
+        assert image.associated_images == {"macro"}
+        assert image.resolutions["level_count"] == 1
+        barrier = Barrier(4)
+
+        def read_macro(_):
+            barrier.wait()
+            macro = image.associated_image("macro")
+            pixels = np.asarray(macro)
+            assert macro.dims == "YXC"
+            assert tuple(macro.shape) == pixels.shape
+            assert pixels.dtype == np.uint8
+            return pixels.copy()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            pixels, *others = pool.map(read_macro, range(4))
+        for other in others:
+            np.testing.assert_array_equal(pixels, other)
+        print("RESULT" + json.dumps(pixels.tolist()))
+        """
+    )
+    actual = np.asarray(_run_cuslide2(path, check))
+    assert actual.shape == expected.shape
+    for start in range(0, expected.shape[0], rows_per_strip):
+        strip = slice(start, start + rows_per_strip)
+        error = np.abs(actual[strip] - expected[strip])
+        assert error.mean() <= 2
+
+
 _CHECK_READ = textwrap.dedent(
     """
     import json, sys

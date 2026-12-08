@@ -388,6 +388,9 @@ public:
      */
     nvimgcodecDecoder_t get_decoder_for(const IfdInfo& ifd_info);
 
+    // Creates an independent decoder for one associated-image read. The caller destroys it.
+    nvimgcodecDecoder_t create_associated_image_decoder() const;
+
     /**
      * @brief Check if nvImageCodec is available and initialized
      *

@@ -540,6 +540,19 @@ NvImageCodecTiffParserManager::NvImageCodecTiffParserManager()
     }
 }
 
+nvimgcodecDecoder_t NvImageCodecTiffParserManager::create_associated_image_decoder() const
+{
+    nvimgcodecExecutionParams_t exec_params{};
+    exec_params.struct_type = NVIMGCODEC_STRUCTURE_TYPE_EXECUTION_PARAMS;
+    exec_params.struct_size = sizeof(exec_params);
+    exec_params.device_id = cpu_only_mode_ ? NVIMGCODEC_DEVICE_CPU_ONLY : NVIMGCODEC_DEVICE_CURRENT;
+    exec_params.max_num_cpu_threads = 1;
+
+    nvimgcodecDecoder_t decoder = nullptr;
+    const auto status = nvimgcodecDecoderCreate(instance_, &decoder, &exec_params, nullptr);
+    return status == NVIMGCODEC_STATUS_SUCCESS ? decoder : nullptr;
+}
+
 nvimgcodecDecoder_t NvImageCodecTiffParserManager::get_decoder_for(const IfdInfo& ifd_info)
 {
     const auto compression = ifd_info.tiff_tags.find("COMPRESSION");
