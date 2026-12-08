@@ -9,8 +9,10 @@
 #include <nvimgcodec.h>
 #endif
 
+#include <array>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <memory>
 #include <map>
@@ -330,10 +332,9 @@ bool is_supported_nvimgcodec_version(uint32_t packed_version);
 std::string format_nvimgcodec_version(uint32_t packed_version);
 
 /**
- * @brief Singleton manager for nvImageCodec TIFF parsing
+ * @brief Singleton manager for nvImageCodec TIFF parsing and decoding
  *
- * Manages the global nvImageCodec instance for TIFF parsing operations.
- * This is separate from the tile decoder manager to avoid conflicts.
+ * Owns the nvImageCodec instance shared by the TIFF code streams and decoders.
  */
 class NvImageCodecTiffParserManager
 {
@@ -345,14 +346,8 @@ public:
      */
     static NvImageCodecTiffParserManager& instance()
     {
-        // Deliberately never destroyed. A static local would register its destructor
-        // via __cxa_atexit *after* the constructor registers shutdown() with
-        // std::atexit, and exit handlers run in reverse registration order, so the
-        // destructor would always run first and tear down CUDA-backed decoder state
-        // at an unsequenced point relative to the CUDA driver's own teardown. That
-        // races and aborts in free() inside libcuda. Leaking the manager leaves
-        // shutdown() to the atexit handler, which is registered after CUDA is
-        // initialized and therefore runs while the driver is still alive.
+        // Retain the manager for the life of the process. Destruction during exit
+        // can race CUDA driver teardown. Use shutdown() for explicit cleanup while CUDA is alive.
         static NvImageCodecTiffParserManager* manager = new NvImageCodecTiffParserManager();
         return *manager;
     }
@@ -388,8 +383,19 @@ public:
      */
     nvimgcodecDecoder_t get_decoder_for(const IfdInfo& ifd_info);
 
-    // Creates an independent decoder for one associated-image read. The caller destroys it.
-    nvimgcodecDecoder_t create_associated_image_decoder() const;
+    struct AssociatedImageDecoderDeleter
+    {
+        NvImageCodecTiffParserManager* manager = nullptr;
+        int device_id = NVIMGCODEC_DEVICE_CPU_ONLY;
+        bool cache_on_release = false;
+
+        void operator()(nvimgcodecDecoder_t decoder) const;
+    };
+    using AssociatedImageDecoder =
+        std::unique_ptr<std::remove_pointer_t<nvimgcodecDecoder_t>, AssociatedImageDecoderDeleter>;
+
+    // Check out an exclusive decoder. The caller marks it reusable after a successful decode.
+    AssociatedImageDecoder acquire_associated_image_decoder();
 
     /**
      * @brief Check if nvImageCodec is available and initialized
@@ -408,8 +414,7 @@ public:
     /**
      * @brief Explicitly release nvImageCodec resources.
      *
-     * Must be called while the CUDA context is still alive — typically
-     * from an atexit() handler registered after CUDA initialization.
+     * Call after outstanding reads finish and while the CUDA context is still alive.
      * Idempotent: safe to call more than once.
      */
     void shutdown();
@@ -427,6 +432,10 @@ private:
     nvimgcodecInstance_t instance_;
     nvimgcodecDecoder_t decoder_;
     nvimgcodecDecoder_t gpu_only_decoder_ = nullptr;  // created on first use
+    // Bound idle decoder resources per execution device. Extra concurrent reads can allocate their own.
+    static constexpr size_t kMaxIdleAssociatedDecoders = 4;
+    std::map<int, std::array<nvimgcodecDecoder_t, kMaxIdleAssociatedDecoders>> idle_associated_decoders_;
+    std::mutex associated_decoders_mutex_;
     bool gpu_only_decoder_created_ = false;
     bool cpu_only_mode_ = false;
     std::mutex gpu_only_decoder_mutex_;

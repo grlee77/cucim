@@ -27,6 +27,7 @@
 #include <iterator>
 #include <thread>     // for std::thread::hardware_concurrency
 #include <type_traits>
+#include <utility>    // for std::exchange
 
 #ifdef CUCIM_HAS_NVIMGCODEC
 #include <nvimgcodec.h>
@@ -540,17 +541,50 @@ NvImageCodecTiffParserManager::NvImageCodecTiffParserManager()
     }
 }
 
-nvimgcodecDecoder_t NvImageCodecTiffParserManager::create_associated_image_decoder() const
+NvImageCodecTiffParserManager::AssociatedImageDecoder NvImageCodecTiffParserManager::acquire_associated_image_decoder()
 {
+    int device_id = NVIMGCODEC_DEVICE_CPU_ONLY;
+    if (!cpu_only_mode_ && cudaGetDevice(&device_id) != cudaSuccess)
+    {
+        return { nullptr, {} };
+    }
+
+    AssociatedImageDecoderDeleter deleter{ this, device_id };
+    {
+        std::lock_guard<std::mutex> lock(associated_decoders_mutex_);
+        auto& idle = idle_associated_decoders_[device_id];
+        auto available = std::find_if(idle.begin(), idle.end(), [](auto decoder) { return decoder != nullptr; });
+        if (available != idle.end())
+        {
+            return { std::exchange(*available, nullptr), deleter };
+        }
+    }
+
     nvimgcodecExecutionParams_t exec_params{};
     exec_params.struct_type = NVIMGCODEC_STRUCTURE_TYPE_EXECUTION_PARAMS;
     exec_params.struct_size = sizeof(exec_params);
-    exec_params.device_id = cpu_only_mode_ ? NVIMGCODEC_DEVICE_CPU_ONLY : NVIMGCODEC_DEVICE_CURRENT;
+    exec_params.device_id = device_id;
     exec_params.max_num_cpu_threads = 1;
 
     nvimgcodecDecoder_t decoder = nullptr;
     const auto status = nvimgcodecDecoderCreate(instance_, &decoder, &exec_params, nullptr);
-    return status == NVIMGCODEC_STATUS_SUCCESS ? decoder : nullptr;
+    return { status == NVIMGCODEC_STATUS_SUCCESS ? decoder : nullptr, deleter };
+}
+
+void NvImageCodecTiffParserManager::AssociatedImageDecoderDeleter::operator()(nvimgcodecDecoder_t decoder) const
+{
+    if (cache_on_release)
+    {
+        std::lock_guard<std::mutex> lock(manager->associated_decoders_mutex_);
+        auto& idle = manager->idle_associated_decoders_.at(device_id);
+        auto empty = std::find(idle.begin(), idle.end(), nullptr);
+        if (empty != idle.end())
+        {
+            *empty = decoder;
+            return;
+        }
+    }
+    nvimgcodecDecoderDestroy(decoder);
 }
 
 nvimgcodecDecoder_t NvImageCodecTiffParserManager::get_decoder_for(const IfdInfo& ifd_info)
@@ -617,6 +651,18 @@ void NvImageCodecTiffParserManager::shutdown()
     cucim::print("[nvimgcodec] Shutting down NvImageCodecTiffParserManager...\n");
     #endif
 
+    for (const auto& [device_id, idle] : idle_associated_decoders_)
+    {
+        for (auto decoder : idle)
+        {
+            if (decoder)
+            {
+                nvimgcodecDecoderDestroy(decoder);
+            }
+        }
+    }
+    idle_associated_decoders_.clear();
+
     if (decoder_)
     {
         nvimgcodecDecoderDestroy(decoder_);
@@ -638,10 +684,6 @@ void NvImageCodecTiffParserManager::shutdown()
 
 NvImageCodecTiffParserManager::~NvImageCodecTiffParserManager()
 {
-    // Not reached at process exit: instance() intentionally leaks the singleton so
-    // that teardown is driven solely by the atexit() handler, which is sequenced
-    // before the CUDA driver's own cleanup. Kept for completeness if an instance is
-    // ever destroyed explicitly while CUDA is still up. shutdown() is idempotent.
     shutdown();
 }
 

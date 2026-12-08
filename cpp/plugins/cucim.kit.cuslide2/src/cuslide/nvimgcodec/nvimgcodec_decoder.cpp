@@ -328,10 +328,9 @@ static bool decode_ifd(const IfdInfo& ifd_info,
         // the CPU-only backends for JPEG 2000, see get_decoder_for()).  For CPU output
         // requests, the buffer_kind is set to STRIDED_HOST below and nvImageCodec
         // handles the GPU decode → host copy internally.
-        // An associated-image read can overlap another read or an in-flight
-        // batch. Keep its decoder state independent of the shared ROI decoder.
-        std::unique_ptr<std::remove_pointer_t<nvimgcodecDecoder_t>, decltype(&nvimgcodecDecoderDestroy)>
-            associated_decoder(roi ? nullptr : manager.create_associated_image_decoder(), nvimgcodecDecoderDestroy);
+        // Return the exclusive decoder after the per-read future, image, and stream are destroyed.
+        auto associated_decoder = roi ? NvImageCodecTiffParserManager::AssociatedImageDecoder{}
+                                      : manager.acquire_associated_image_decoder();
         nvimgcodecDecoder_t decoder = roi ? manager.get_decoder_for(ifd_info) : associated_decoder.get();
         if (!decoder)
         {
@@ -500,6 +499,11 @@ static bool decode_ifd(const IfdInfo& ifd_info,
         }
         UniqueFuture decode_future(decode_future_raw);
 
+        if (associated_decoder && nvimgcodecFutureWaitForAll(decode_future.get()) != NVIMGCODEC_STATUS_SUCCESS)
+        {
+            return false;
+        }
+
         nvimgcodecProcessingStatus_t decode_status = NVIMGCODEC_PROCESSING_STATUS_UNKNOWN;
         size_t status_size = 1;
         status = nvimgcodecFutureGetProcessingStatus(decode_future.get(), &decode_status, &status_size);
@@ -529,6 +533,7 @@ static bool decode_ifd(const IfdInfo& ifd_info,
         {
             output_buffer = reinterpret_cast<uint8_t*>(decode_buffer.release());
         }
+        associated_decoder.get_deleter().cache_on_release = true;
         return true;
     }
     catch (const std::exception& e)

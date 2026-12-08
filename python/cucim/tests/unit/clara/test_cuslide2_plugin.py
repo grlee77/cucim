@@ -167,6 +167,7 @@ def test_cuslide2_reads_synthetic_pyramid(
 
 def test_cuslide2_reads_philips_macro(tmp_path):
     path = tmp_path / "philips.tiff"
+    other_path = tmp_path / "other-philips.tiff"
     description = """
     <DataObject ObjectType="DPUfsImport">
       <Attribute Name="PIM_DP_SCANNED_IMAGES">
@@ -187,29 +188,32 @@ def test_cuslide2_reads_philips_macro(tmp_path):
     """
     macro = _make_image((73, 96, 3))
     rows_per_strip = 32
-    with tifffile.TiffWriter(path) as tif:
-        tif.write(
-            _make_image(),
-            tile=(TILE, TILE),
-            photometric="rgb",
-            description=description,
-            software="Philips",
-            metadata=None,
-        )
-        tif.write(
-            macro,
-            rowsperstrip=rows_per_strip,
-            photometric="rgb",
-            compression="jpeg",
-            compressionargs={"level": 95},
-            description="Macro",
-            metadata=None,
-        )
+    expected = []
+    base_image = _make_image()
+    for slide, pixels in ((path, macro), (other_path, 255 - macro)):
+        with tifffile.TiffWriter(slide) as tif:
+            tif.write(
+                base_image,
+                tile=(TILE, TILE),
+                photometric="rgb",
+                description=description,
+                software="Philips",
+                metadata=None,
+            )
+            tif.write(
+                pixels,
+                rowsperstrip=rows_per_strip,
+                photometric="rgb",
+                compression="jpeg",
+                compressionargs={"level": 95},
+                description="Macro",
+                metadata=None,
+            )
 
-    with tifffile.TiffFile(path) as tif:
-        page = tif.pages[1]
-        assert len(page.dataoffsets) == 3
-        expected = page.asarray()
+        with tifffile.TiffFile(slide) as tif:
+            page = tif.pages[1]
+            assert len(page.dataoffsets) == 3
+            expected.append(page.asarray())
 
     check = textwrap.dedent(
         """
@@ -220,12 +224,9 @@ def test_cuslide2_reads_philips_macro(tmp_path):
         import numpy as np
         from cucim import CuImage
 
-        image = CuImage(sys.argv[1])
-        assert image.associated_images == {"macro"}
-        assert image.resolutions["level_count"] == 1
         barrier = Barrier(4)
 
-        def read_macro(_):
+        def read_macro(image):
             barrier.wait()
             macro = image.associated_image("macro")
             pixels = np.asarray(macro)
@@ -234,19 +235,29 @@ def test_cuslide2_reads_philips_macro(tmp_path):
             assert pixels.dtype == np.uint8
             return pixels.copy()
 
+        results = []
         with ThreadPoolExecutor(max_workers=4) as pool:
-            pixels, *others = pool.map(read_macro, range(4))
-        for other in others:
-            np.testing.assert_array_equal(pixels, other)
-        print("RESULT" + json.dumps(pixels.tolist()))
+            for path in (sys.argv[1], sys.argv[2], sys.argv[1]):
+                with CuImage(path) as image:
+                    assert image.associated_images == {"macro"}
+                    assert image.resolutions["level_count"] == 1
+                    pixels, *others = pool.map(read_macro, [image] * 4)
+                    for other in others:
+                        np.testing.assert_array_equal(pixels, other)
+                    results.append(pixels.tolist())
+        print("RESULT" + json.dumps(results))
         """
     )
-    actual = np.asarray(_run_cuslide2(path, check))
-    assert actual.shape == expected.shape
-    for start in range(0, expected.shape[0], rows_per_strip):
-        strip = slice(start, start + rows_per_strip)
-        error = np.abs(actual[strip] - expected[strip])
-        assert error.mean() <= 2
+    results = _run_cuslide2(path, check, str(other_path))
+    for result, reference in zip(
+        results, (*expected, expected[0]), strict=True
+    ):
+        actual = np.asarray(result)
+        assert actual.shape == reference.shape
+        for start in range(0, reference.shape[0], rows_per_strip):
+            strip = slice(start, start + rows_per_strip)
+            error = np.abs(actual[strip] - reference[strip])
+            assert error.mean() <= 2
 
 
 _CHECK_READ = textwrap.dedent(
