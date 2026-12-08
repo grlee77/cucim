@@ -137,7 +137,19 @@ extern "C" __global__ void cucim_corner_subpix(
     // 2. both normal equations have the determinant axx*ayy - axy^2
     // (products rounded separately, so that a determinant that is exactly
     // zero, e.g. axx == ayy == axy, stays zero)
-    const F det = _mul_rn(axx, ayy) - _mul_rn(axy, axy);
+    F det = _mul_rn(axx, ayy) - _mul_rn(axy, axy);
+    // Keep the usual solve unchanged. Large finite gradient sums can
+    // overflow their products even though the solution is representable.
+    // Scale both systems (including their right-hand sides) together;
+    // leave the gradients and residual variances in their original units.
+    if (!isfinite(det)) {{
+        const F scale = fmax(axx, ayy);
+        axx /= scale; axy /= scale; ayy /= scale;
+        bxx_x /= scale; bxx_y /= scale;
+        bxy_x /= scale; bxy_y /= scale;
+        byy_x /= scale; byy_y /= scale;
+        det = _mul_rn(axx, ayy) - _mul_rn(axy, axy);
+    }}
     if (det == F(0)) {{
         // np.linalg.solve raises LinAlgError: not classified
         if (lane == 0) {{ out[2 * k] = nan; out[2 * k + 1] = nan; }}
@@ -181,10 +193,13 @@ extern "C" __global__ void cucim_corner_subpix(
     }} else {{
         t = (double)(var_edge / var_dot);
     }}
-    if (t > t_crit_dot) {{
+    // Both tests can accept when alpha < 0.5; scikit-image then leaves
+    // the corner unclassified, just as when neither test accepts.
+    const int corner_class = int(t < t_crit_edge) - int(t > t_crit_dot);
+    if (corner_class == -1) {{
         out[2 * k] = F(y0) + ey_dot;
         out[2 * k + 1] = F(x0) + ex_dot;
-    }} else if (t < t_crit_edge) {{
+    }} else if (corner_class == 1) {{
         out[2 * k] = F(y0) + ey_edge;
         out[2 * k + 1] = F(x0) + ex_edge;
     }} else {{

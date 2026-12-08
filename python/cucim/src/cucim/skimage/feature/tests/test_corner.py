@@ -699,6 +699,48 @@ def test_subpix_vs_skimage(window_size, dtype, alpha):
     np.testing.assert_allclose(res, ref, rtol=0, atol=atol, equal_nan=True)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("alpha", [0.01, 0.1, 0.25, 0.49, 0.5, 0.9, 0.99])
+def test_subpix_overlapping_class_tests(dtype, alpha):
+    from skimage.feature import corner_subpix as corner_subpix_cpu
+
+    image = np.random.default_rng(1).random((25, 25)).astype(dtype)
+    corners = np.array([(y, x) for y in range(5, 20) for x in range(5, 20)])
+    expected = corner_subpix_cpu(image, corners, alpha=alpha)
+    actual = corner_subpix(cp.asarray(image), corners, alpha=alpha).get()
+    assert_equal(np.isnan(actual), np.isnan(expected))
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "dtype, scale",
+    [
+        (np.float32, 1),
+        (np.float32, 1e8),
+        (np.float32, 1e10),
+        (np.float32, 1e15),
+        (np.float64, 1e80),
+    ],
+)
+def test_subpix_large_intensities(dtype, scale):
+    from skimage.feature import corner_subpix as corner_subpix_cpu
+
+    image = np.zeros((50, 50), dtype=dtype)
+    image[:25, :25] = scale
+    image[25:, 25:] = scale
+    corners = np.array([[24, 24], [25, 25]])
+    expected = corner_subpix_cpu(image, corners)
+    actual = corner_subpix(cp.asarray(image), corners).get()
+    np.testing.assert_allclose(expected, [[24.5, 24.5]] * 2)
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-5)
+
+    # A singular straight edge must remain unclassified at the same scale.
+    image[:] = 0
+    image[:25] = scale
+    assert np.isnan(corner_subpix_cpu(image, corners)).all()
+    assert cp.isnan(corner_subpix(cp.asarray(image), corners)).all()
+
+
 def test_num_peaks():
     """For a bunch of different values of num_peaks, check that
     peak_local_max returns exactly the right amount of peaks. Test
