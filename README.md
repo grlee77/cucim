@@ -116,6 +116,20 @@ To enable the cuslide2 plugin, set the `ENABLE_CUSLIDE2` environment variable:
 ENABLE_CUSLIDE2=1 python your_script.py
 ```
 
+### Retaining associated-image decoders
+
+Set `CUCIM_MAX_IDLE_ASSOCIATED_DECODERS` to a nonnegative integer to control
+how many idle decoders cuslide2 retains per execution device for
+`CuImage.associated_image()`. The plugin reads the setting when its TIFF
+decoder manager initializes. The default is `4`. Use `0` to disable reuse,
+`1` to retain at most one decoder after a burst, or a larger value to reuse
+more decoders across repeated bursts of concurrent reads. Invalid values
+produce a warning and use the default.
+
+The plugin creates decoders as reads need them. Serial reads can reuse a
+single decoder even with a higher limit. Concurrent reads can create
+temporary decoders when all cached decoders are busy.
+
 ### Requirements
 
 The plugin decodes with [nvImageCodec](https://developer.nvidia.com/nvimagecodec)

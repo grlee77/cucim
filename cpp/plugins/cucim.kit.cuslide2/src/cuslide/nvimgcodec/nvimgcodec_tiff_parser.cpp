@@ -20,14 +20,16 @@
 #include "nvimgcodec_tiff_parser.h"
 
 #include <algorithm>  // for std::transform
+#include <charconv>
 #include <cstddef>    // for size_t
 #include <cstdlib>    // for std::atexit, std::getenv, std::strtol
 #include <cstring>    // for strlen
 #include <format>
 #include <iterator>
+#include <string_view>
+#include <system_error>
 #include <thread>     // for std::thread::hardware_concurrency
 #include <type_traits>
-#include <utility>    // for std::exchange
 
 #ifdef CUCIM_HAS_NVIMGCODEC
 #include <nvimgcodec.h>
@@ -411,8 +413,36 @@ static bool extract_tag_value(const std::vector<uint8_t>& buffer, int value_coun
 // NvImageCodecTiffParserManager Implementation
 // ============================================================================
 
+static size_t configured_idle_associated_decoder_limit()
+{
+    constexpr size_t default_limit = 4;
+    const char* value = std::getenv("CUCIM_MAX_IDLE_ASSOCIATED_DECODERS");
+    if (!value)
+    {
+        return default_limit;
+    }
+
+    const std::string_view text(value);
+    const char* end = text.data() + text.size();
+    size_t limit = 0;
+    const auto [parsed_end, error] = std::from_chars(text.data(), end, limit);
+    if (error == std::errc{} && parsed_end == end)
+    {
+        return limit;
+    }
+
+    cucim::print(stderr,
+                 "[cuslide2] WARNING: CUCIM_MAX_IDLE_ASSOCIATED_DECODERS='{}' must be a nonnegative integer. "
+                 "Using {} instead.\n",
+                 value, default_limit);
+    return default_limit;
+}
+
 NvImageCodecTiffParserManager::NvImageCodecTiffParserManager()
-    : instance_(nullptr), decoder_(nullptr), initialized_(false)
+    : instance_(nullptr),
+      decoder_(nullptr),
+      max_idle_associated_decoders_(configured_idle_associated_decoder_limit()),
+      initialized_(false)
 {
     try
     {
@@ -550,13 +580,16 @@ NvImageCodecTiffParserManager::AssociatedImageDecoder NvImageCodecTiffParserMana
     }
 
     AssociatedImageDecoderDeleter deleter{ this, device_id };
+    if (max_idle_associated_decoders_ != 0)
     {
         std::lock_guard<std::mutex> lock(associated_decoders_mutex_);
-        auto& idle = idle_associated_decoders_[device_id];
-        auto available = std::find_if(idle.begin(), idle.end(), [](auto decoder) { return decoder != nullptr; });
-        if (available != idle.end())
+        const auto entry = idle_associated_decoders_.find(device_id);
+        if (entry != idle_associated_decoders_.end() && !entry->second.empty())
         {
-            return { std::exchange(*available, nullptr), deleter };
+            auto& idle = entry->second;
+            auto decoder = idle.back();
+            idle.pop_back();
+            return { decoder, deleter };
         }
     }
 
@@ -573,15 +606,21 @@ NvImageCodecTiffParserManager::AssociatedImageDecoder NvImageCodecTiffParserMana
 
 void NvImageCodecTiffParserManager::AssociatedImageDecoderDeleter::operator()(nvimgcodecDecoder_t decoder) const
 {
-    if (cache_on_release)
+    if (cache_on_release && manager->max_idle_associated_decoders_ != 0)
     {
-        std::lock_guard<std::mutex> lock(manager->associated_decoders_mutex_);
-        auto& idle = manager->idle_associated_decoders_.at(device_id);
-        auto empty = std::find(idle.begin(), idle.end(), nullptr);
-        if (empty != idle.end())
+        try
         {
-            *empty = decoder;
-            return;
+            std::lock_guard<std::mutex> lock(manager->associated_decoders_mutex_);
+            auto& idle = manager->idle_associated_decoders_[device_id];
+            if (idle.size() < manager->max_idle_associated_decoders_)
+            {
+                idle.push_back(decoder);
+                return;
+            }
+        }
+        catch (const std::exception&)
+        {
+            // On a cache failure, release the decoder and let the completed read succeed.
         }
     }
     nvimgcodecDecoderDestroy(decoder);
@@ -655,10 +694,7 @@ void NvImageCodecTiffParserManager::shutdown()
     {
         for (auto decoder : idle)
         {
-            if (decoder)
-            {
-                nvimgcodecDecoderDestroy(decoder);
-            }
+            nvimgcodecDecoderDestroy(decoder);
         }
     }
     idle_associated_decoders_.clear();

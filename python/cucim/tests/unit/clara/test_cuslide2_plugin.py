@@ -165,7 +165,19 @@ def test_cuslide2_reads_synthetic_pyramid(
         assert mae <= max_mae, (device, mae)
 
 
-def test_cuslide2_reads_philips_macro(tmp_path):
+@pytest.mark.parametrize(
+    "idle_limit,workers",
+    [(None, 4), ("0", 4), ("1", 4), ("8", 8)],
+    ids=["default", "no-reuse", "one-idle", "eight-idle"],
+)
+def test_cuslide2_reads_philips_macro(
+    tmp_path, monkeypatch, idle_limit, workers
+):
+    if idle_limit is None:
+        monkeypatch.delenv("CUCIM_MAX_IDLE_ASSOCIATED_DECODERS", raising=False)
+    else:
+        monkeypatch.setenv("CUCIM_MAX_IDLE_ASSOCIATED_DECODERS", idle_limit)
+
     path = tmp_path / "philips.tiff"
     other_path = tmp_path / "other-philips.tiff"
     description = """
@@ -224,7 +236,8 @@ def test_cuslide2_reads_philips_macro(tmp_path):
         import numpy as np
         from cucim import CuImage
 
-        barrier = Barrier(4)
+        workers = int(sys.argv[3])
+        barrier = Barrier(workers)
 
         def read_macro(image):
             barrier.wait()
@@ -236,19 +249,19 @@ def test_cuslide2_reads_philips_macro(tmp_path):
             return pixels.copy()
 
         results = []
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             for path in (sys.argv[1], sys.argv[2], sys.argv[1]):
                 with CuImage(path) as image:
                     assert image.associated_images == {"macro"}
                     assert image.resolutions["level_count"] == 1
-                    pixels, *others = pool.map(read_macro, [image] * 4)
+                    pixels, *others = pool.map(read_macro, [image] * workers)
                     for other in others:
                         np.testing.assert_array_equal(pixels, other)
                     results.append(pixels.tolist())
         print("RESULT" + json.dumps(results))
         """
     )
-    results = _run_cuslide2(path, check, str(other_path))
+    results = _run_cuslide2(path, check, str(other_path), str(workers))
     for result, reference in zip(
         results, (*expected, expected[0]), strict=True
     ):

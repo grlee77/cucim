@@ -9,7 +9,6 @@
 #include <nvimgcodec.h>
 #endif
 
-#include <array>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -433,8 +432,8 @@ private:
     nvimgcodecDecoder_t decoder_;
     nvimgcodecDecoder_t gpu_only_decoder_ = nullptr;  // created on first use
     // Bound idle decoder resources per execution device. Extra concurrent reads can allocate their own.
-    static constexpr size_t kMaxIdleAssociatedDecoders = 4;
-    std::map<int, std::array<nvimgcodecDecoder_t, kMaxIdleAssociatedDecoders>> idle_associated_decoders_;
+    const size_t max_idle_associated_decoders_;
+    std::map<int, std::vector<nvimgcodecDecoder_t>> idle_associated_decoders_;
     std::mutex associated_decoders_mutex_;
     bool gpu_only_decoder_created_ = false;
     bool cpu_only_mode_ = false;
